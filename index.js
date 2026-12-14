@@ -7,6 +7,7 @@ import { notFoundHandler } from "./src/middleware/notFound.js";
 import { errorHandler } from "./src/middleware/errorHandler.js";
 import healthRoutes from "./src/routes/health.routes.js";
 import authRoutes from "./src/routes/auth.routes.js";
+import usersRoutes from "./src/routes/users.routes.js";
 import servicesRoutes from "./src/routes/services.routes.js";
 
 const app = express();
@@ -43,6 +44,9 @@ app.use("/api/health", healthRoutes);
 
 // Auth verification endpoints (JWT + role checks)
 app.use("/api/auth", authRoutes);
+
+// User management endpoints (profile + admin customer management)
+app.use("/api/users", usersRoutes);
 
 // Services endpoints (preserves existing /services and adds /api/services)
 app.use("/services", servicesRoutes);
