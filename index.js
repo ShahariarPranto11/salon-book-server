@@ -6,6 +6,7 @@ import { closeDatabase, connectToMongoDB } from "./src/config/db.js";
 import { notFoundHandler } from "./src/middleware/notFound.js";
 import { errorHandler } from "./src/middleware/errorHandler.js";
 import healthRoutes from "./src/routes/health.routes.js";
+import authRoutes from "./src/routes/auth.routes.js";
 import servicesRoutes from "./src/routes/services.routes.js";
 
 const app = express();
@@ -39,6 +40,9 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 // Health check endpoints
 app.use("/health", healthRoutes);
 app.use("/api/health", healthRoutes);
+
+// Auth verification endpoints (JWT + role checks)
+app.use("/api/auth", authRoutes);
 
 // Services endpoints (preserves existing /services and adds /api/services)
 app.use("/services", servicesRoutes);
