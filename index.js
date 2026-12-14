@@ -53,7 +53,29 @@ app.post(
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
-// 2. Health check route (checks if server and MongoDB are alive)
+// Ensure MongoDB is connected on Vercel Serverless cold starts
+app.use(async (_req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (error) {
+    console.error("Database connection error:", error);
+    res.status(503).json({
+      success: false,
+      message: "Database connection failed.",
+    });
+  }
+});
+
+// 2. Root & health check routes (checks if server and MongoDB are alive)
+app.get("/", (_req, res) => {
+  res.json({
+    status: "ok",
+    service: "salon-book-server",
+    message: "SalonBook API is running.",
+  });
+});
+
 async function healthCheck(_req, res) {
   try {
     await pingDB();
@@ -159,4 +181,9 @@ async function shutdown() {
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 
-startServer();
+// Only bind a local port when NOT running as a Vercel Serverless Function
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export default app;
