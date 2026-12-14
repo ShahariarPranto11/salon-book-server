@@ -1,29 +1,38 @@
+import "dotenv/config";
 import express from "express";
 import cors from "cors";
 
-import { env, validateEnv } from "./src/config/env.js";
-import { closeDatabase, connectToMongoDB } from "./src/config/db.js";
-import { notFoundHandler } from "./src/middleware/notFound.js";
-import { errorHandler } from "./src/middleware/errorHandler.js";
-import healthRoutes from "./src/routes/health.routes.js";
-import authRoutes from "./src/routes/auth.routes.js";
-import usersRoutes from "./src/routes/users.routes.js";
-import servicesRoutes from "./src/routes/services.routes.js";
+import { closeDB, connectDB, pingDB } from "./db.js";
+import {
+  verifyAdmin,
+  verifyCustomer,
+  verifyToken,
+} from "./middleware/auth.js";
+import usersRouter from "./routes/users.js";
+import servicesRouter from "./routes/services.js";
+import appointmentsRouter from "./routes/appointments.js";
+import adminRouter from "./routes/admin.js";
+import uploadsRouter from "./routes/uploads.js";
+import paymentsRouter, {
+  createCheckoutSession,
+  handleStripeWebhook,
+} from "./routes/payments.js";
 
 const app = express();
+const PORT = Number(process.env.PORT) || 5000;
 
-app.disable("x-powered-by");
+// Allowed frontend origins (defaults to http://localhost:3000)
+const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/$/, ""))
+  .filter(Boolean);
 
-// CORS configured for the SalonBook Next.js frontend with credentials support
+// 1. Global middleware
 app.use(
   cors({
     origin(origin, callback) {
-      // Allow non-browser requests (curl, health checks, webhooks)
-      if (!origin) {
-        return callback(null, true);
-      }
-      const normalized = origin.replace(/\/$/, "");
-      if (env.clientOrigins.includes(normalized)) {
+      // Allow requests with no origin (Postman, curl, health checks)
+      if (!origin || allowedOrigins.includes(origin.replace(/\/$/, ""))) {
         return callback(null, true);
       }
       return callback(new Error("CORS origin not allowed"));
@@ -34,60 +43,120 @@ app.use(
   })
 );
 
-// Note: Future Stripe webhook route must be mounted with express.raw() BEFORE express.json().
+// Stripe webhook MUST use express.raw() BEFORE express.json() so signature verification works
+app.post(
+  "/api/payments/webhook",
+  express.raw({ type: "application/json" }),
+  handleStripeWebhook
+);
+
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
-// Health check endpoints
-app.use("/health", healthRoutes);
-app.use("/api/health", healthRoutes);
+// 2. Health check route (checks if server and MongoDB are alive)
+async function healthCheck(_req, res) {
+  try {
+    await pingDB();
+    res.json({
+      status: "ok",
+      service: "salon-book-server",
+      database: "connected",
+      uptime: Math.floor(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  } catch {
+    res.status(503).json({
+      status: "degraded",
+      service: "salon-book-server",
+      database: "disconnected",
+      timestamp: new Date().toISOString(),
+    });
+  }
+}
 
-// Auth verification endpoints (JWT + role checks)
-app.use("/api/auth", authRoutes);
+app.get("/health", healthCheck);
+app.get("/api/health", healthCheck);
 
-// User management endpoints (profile + admin customer management)
-app.use("/api/users", usersRoutes);
+// 3. Simple auth check routes (useful for verifying JWT & roles)
+app.get("/api/auth/me", verifyToken, (req, res) => {
+  res.json({ success: true, user: req.user });
+});
 
-// Services endpoints (preserves existing /services and adds /api/services)
-app.use("/services", servicesRoutes);
-app.use("/api/services", servicesRoutes);
+app.get("/api/auth/customer-check", verifyToken, verifyCustomer, (req, res) => {
+  res.json({ success: true, role: req.user.role, userId: req.user.id });
+});
 
-// 404 and centralized error handlers
-app.use(notFoundHandler);
-app.use(errorHandler);
+app.get("/api/auth/admin-check", verifyToken, verifyAdmin, (req, res) => {
+  res.json({ success: true, role: req.user.role, userId: req.user.id });
+});
 
-let server = null;
+// 4. Main feature routes
+app.use("/api/users", usersRouter);
+app.use("/api/services", servicesRouter);
+app.use("/services", servicesRouter); // Preserves original /services path
+app.use("/api/appointments", appointmentsRouter);
+// Frontend Pay Now button calls POST /api/appointments/:id/pay
+app.post(
+  "/api/appointments/:id/pay",
+  verifyToken,
+  verifyCustomer,
+  createCheckoutSession
+);
+app.use("/api/payments", paymentsRouter);
+app.use("/api/admin", adminRouter);
+app.use("/api/uploads", uploadsRouter);
+
+// 5. Fallback 404 handler for unknown routes
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `Route not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+// 6. Fallback error handler (e.g., malformed JSON or CORS error)
+app.use((err, _req, res, _next) => {
+  if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
+    return res
+      .status(400)
+      .json({ success: false, message: "Invalid JSON payload." });
+  }
+  if (err?.message === "CORS origin not allowed") {
+    return res
+      .status(403)
+      .json({ success: false, message: "Origin not allowed by CORS policy." });
+  }
+  console.error("Unhandled server error:", err);
+  res.status(500).json({ success: false, message: "Internal Server Error" });
+});
+
+// 7. Connect to MongoDB first, then start listening for requests
+let server;
 
 async function startServer() {
   try {
-    validateEnv();
-    await connectToMongoDB();
-
-    server = app.listen(env.port, () => {
-      console.log(
-        `SalonBook server running on port ${env.port} (${env.nodeEnv})`
-      );
-      console.log(`Allowed CORS origin(s): ${env.clientOrigins.join(", ")}`);
+    await connectDB();
+    server = app.listen(PORT, () => {
+      console.log(`SalonBook server running on http://localhost:${PORT}`);
+      console.log(`Allowed CORS origin(s): ${allowedOrigins.join(", ")}`);
     });
-  } catch (err) {
-    console.error("Failed to start SalonBook server:", err.message);
-    await closeDatabase().catch(() => {});
+  } catch (error) {
+    console.error("Failed to start server:", error.message);
+    await closeDB().catch(() => {});
     process.exit(1);
   }
 }
 
-async function shutdown(signal) {
-  console.log(`\nReceived ${signal}. Shutting down gracefully...`);
+// Gracefully close server and MongoDB when stopped (Ctrl+C)
+async function shutdown() {
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await closeDatabase().catch(() => {});
+  await closeDB().catch(() => {});
   process.exit(0);
 }
 
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
 
 startServer();
-
-export { app, connectToMongoDB };
